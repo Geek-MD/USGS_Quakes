@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.11] - 2026-12-03
+
+### Fixed
+- Expired earthquake entities are now removed from Home Assistant's entity registry instead of returning as unavailable restored entities after a restart; existing stale entries are reconciled after the first successful feed refresh.
+- Dispatcher subscriptions are released through the entity lifecycle when an earthquake leaves the feed.
+
+### Added
+- Regression tests for registered and legacy unregistered entity cleanup.
+
 ## [1.2.10] - 2026-11-09
 
 ### Changed
