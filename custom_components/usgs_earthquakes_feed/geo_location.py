@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
-from typing import Any, Callable
-
 import logging
+from datetime import timedelta
+from typing import Any
 
 from aio_geojson_usgs_earthquakes import UsgsEarthquakeHazardsProgramFeedManager
 from aio_geojson_usgs_earthquakes.feed_entry import UsgsEarthquakeHazardsProgramFeedEntry
 
 from homeassistant.components.geo_location import GeolocationEvent
-from homeassistant.const import ATTR_TIME, EVENT_HOMEASSISTANT_START, UnitOfLength
+from homeassistant.const import ATTR_TIME, EVENT_HOMEASSISTANT_START, Platform, UnitOfLength
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
@@ -115,6 +115,7 @@ class UsgsQuakesFeedEntityManager:
     async def async_update(self) -> None:
         _LOGGER.debug("USGS Quakes: Ejecutando async_update (manager)")
         await self._feed_manager.update()
+        self._remove_stale_registry_entries()
         _LOGGER.debug("Feed entity manager updated. Entradas del feed: %d", len(self._feed_manager.feed_entries))
 
         # Build a list of all current events
@@ -148,6 +149,30 @@ class UsgsQuakesFeedEntityManager:
         # Dispatch update for sensor
         async_dispatcher_send(self._hass, SIGNAL_EVENTS_UPDATED.format(self._entry_id))
 
+    def _remove_stale_registry_entries(self) -> None:
+        """Remove restored earthquake entities that are no longer in the feed."""
+        if (
+            self._feed_manager.last_update is None
+            or self._feed_manager.last_update
+            != self._feed_manager.last_update_successful
+        ):
+            return
+
+        entity_registry = er.async_get(self._hass)
+        current_unique_ids = {
+            f"{self._entry_id}_{external_id}"
+            for external_id in self._feed_manager.feed_entries
+        }
+        for registry_entry in er.async_entries_for_config_entry(
+            entity_registry, self._entry_id
+        ):
+            if (
+                registry_entry.domain == Platform.GEO_LOCATION
+                and registry_entry.platform == DOMAIN
+                and registry_entry.unique_id not in current_unique_ids
+            ):
+                entity_registry.async_remove(registry_entry.entity_id)
+
     def get_entry(self, external_id: str) -> UsgsEarthquakeHazardsProgramFeedEntry | None:
         return self._feed_manager.feed_entries.get(external_id)
 
@@ -159,6 +184,26 @@ class UsgsQuakesFeedEntityManager:
         async_dispatcher_send(self._hass, SIGNAL_UPDATE_ENTITY.format(external_id))
 
     async def _remove_entity(self, external_id: str) -> None:
+        if (
+            self._feed_manager.last_update is None
+            or self._feed_manager.last_update
+            != self._feed_manager.last_update_successful
+        ):
+            async_dispatcher_send(
+                self._hass, SIGNAL_DELETE_ENTITY.format(external_id)
+            )
+            return
+
+        entity_registry = er.async_get(self._hass)
+        unique_id = f"{self._entry_id}_{external_id}"
+        entity_id = entity_registry.async_get_entity_id(
+            Platform.GEO_LOCATION, DOMAIN, unique_id
+        )
+        if entity_id is not None:
+            entity_registry.async_remove(entity_id)
+            return
+
+        # Entities created before they had a unique ID are not registered.
         async_dispatcher_send(self._hass, SIGNAL_DELETE_ENTITY.format(external_id))
 
 class UsgsQuakesEvent(GeolocationEvent):
@@ -173,8 +218,6 @@ class UsgsQuakesEvent(GeolocationEvent):
         self._manager = manager
         self._external_id = external_id
         self._attr_unique_id = f"{manager._entry_id}_{external_id}"
-        self._remove_signal_delete: Callable[[], None]
-        self._remove_signal_update: Callable[[], None]
         self._place = None
         self._magnitude = None
         self._time = None
@@ -194,17 +237,23 @@ class UsgsQuakesEvent(GeolocationEvent):
         )
 
     async def async_added_to_hass(self) -> None:
-        self._remove_signal_delete = async_dispatcher_connect(
-            self.hass, SIGNAL_DELETE_ENTITY.format(self._external_id), self._delete_callback
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                SIGNAL_DELETE_ENTITY.format(self._external_id),
+                self._delete_callback,
+            )
         )
-        self._remove_signal_update = async_dispatcher_connect(
-            self.hass, SIGNAL_UPDATE_ENTITY.format(self._external_id), self._update_callback
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                SIGNAL_UPDATE_ENTITY.format(self._external_id),
+                self._update_callback,
+            )
         )
 
     @callback
     def _delete_callback(self) -> None:
-        self._remove_signal_delete()
-        self._remove_signal_update()
         self.hass.async_create_task(self.async_remove(force_remove=True))
 
     @callback
