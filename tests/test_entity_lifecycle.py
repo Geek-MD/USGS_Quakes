@@ -1,6 +1,8 @@
 """Test cleanup of transient earthquake entities."""
 
 import ast
+import asyncio
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -30,6 +32,66 @@ def _manager_method(method_name):
 
 
 class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_setup_schedules_one_initial_refresh_and_an_unloadable_timer(self):
+        setup = next(
+            node
+            for node in ast.parse(GEO_LOCATION.read_text()).body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_setup_entry"
+        )
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def refresh():
+            started.set()
+            await release.wait()
+
+        manager = SimpleNamespace(async_update=refresh)
+        cancel_interval = Mock()
+        track_interval = Mock(return_value=cancel_interval)
+        namespace = {
+            "HomeAssistant": object,
+            "ConfigEntry": object,
+            "AddEntitiesCallback": object,
+            "datetime": datetime,
+            "callback": lambda func: func,
+            "UsgsQuakesFeedEntityManager": Mock(return_value=manager),
+            "DOMAIN": "usgs_earthquakes_feed",
+            "SCAN_INTERVAL": timedelta(minutes=5),
+            "async_track_time_interval": track_interval,
+        }
+        exec(
+            compile(ast.Module(body=[setup], type_ignores=[]), "geo_location.py", "exec"),
+            namespace,
+        )
+        hass = SimpleNamespace(data={})
+        tasks = []
+
+        def create_background_task(_hass, coro, _name, *, eager_start):
+            self.assertFalse(eager_start)
+            tasks.append(asyncio.create_task(coro))
+
+        entry = SimpleNamespace(
+            data={}, options={}, entry_id="entry",
+            async_on_unload=Mock(),
+            async_create_background_task=Mock(side_effect=create_background_task),
+        )
+        try:
+            await asyncio.wait_for(namespace["async_setup_entry"](hass, entry, Mock()), 1)
+            entry.async_create_background_task.assert_called_once()
+            await asyncio.wait_for(started.wait(), 1)
+            self.assertFalse(tasks[0].done())
+            _, scheduled_refresh, interval = track_interval.call_args.args
+            self.assertEqual(interval, timedelta(minutes=5))
+            entry.async_on_unload.assert_called_once_with(cancel_interval)
+
+            release.set()
+            await asyncio.wait_for(tasks[0], 1)
+            scheduled_refresh(datetime.now())
+            self.assertEqual(entry.async_create_background_task.call_count, 2)
+        finally:
+            release.set()
+            await asyncio.gather(*tasks)
+
     async def test_expired_registered_entity_is_removed_from_registry(self):
         registry = Mock()
         registry.async_get_entity_id.return_value = "geo_location.old_quake"
