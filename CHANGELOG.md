@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.12]
+
+### Fixed
+- The first USGS feed refresh runs in the background, allowing geolocation setup to finish while USGS responds.
+- Removed the duplicate startup refresh. Periodic refreshes still run every five minutes and are canceled when the integration unloads.
+
 ## [1.2.11] - 2026-12-03
 
 ### Fixed

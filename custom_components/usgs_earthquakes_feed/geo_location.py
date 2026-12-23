@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from aio_geojson_usgs_earthquakes import UsgsEarthquakeHazardsProgramFeedManager
 from aio_geojson_usgs_earthquakes.feed_entry import UsgsEarthquakeHazardsProgramFeedEntry
 
 from homeassistant.components.geo_location import GeolocationEvent
-from homeassistant.const import ATTR_TIME, EVENT_HOMEASSISTANT_START, Platform, UnitOfLength
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import ATTR_TIME, Platform, UnitOfLength
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -34,7 +36,7 @@ SOURCE = "usgs_earthquakes_feed"
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: Any,
+    config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up USGS Quakes platform."""
@@ -61,15 +63,19 @@ async def async_setup_entry(
         entry_id,
     )
 
-    hass.data.setdefault(DOMAIN, {})[entry_id] = {}
-    hass.data[DOMAIN][entry_id]["manager"] = manager
-    await manager.async_init()
+    hass.data.setdefault(DOMAIN, {}).setdefault(entry_id, {})["manager"] = manager
 
-    async def start_feed_manager(event: Any = None) -> None:
-        _LOGGER.debug("USGS Quakes: Inicio de actualización tras EVENT_HOMEASSISTANT_START")
-        await manager.async_update()
+    @callback
+    def schedule_refresh(_now: datetime | None = None) -> None:
+        config_entry.async_create_background_task(
+            hass, manager.async_update(), "Refresh USGS Quakes feed", eager_start=False
+        )
 
-    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_START, start_feed_manager)
+    config_entry.async_on_unload(
+        async_track_time_interval(hass, schedule_refresh, SCAN_INTERVAL)
+    )
+    schedule_refresh()
+
 
 class UsgsQuakesFeedEntityManager:
     """Manages entities from USGS feed."""
@@ -87,6 +93,7 @@ class UsgsQuakesFeedEntityManager:
         self._hass = hass
         self._async_add_entities = async_add_entities
         self._entry_id = entry_id
+        self._update_lock = asyncio.Lock()
         session = async_get_clientsession(hass)
 
         self._feed_manager = UsgsEarthquakeHazardsProgramFeedManager(
@@ -101,20 +108,10 @@ class UsgsQuakesFeedEntityManager:
         )
         self._latest_events: list[dict[str, Any]] = []
 
-    async def async_init(self) -> None:
-        async def update(event_time: Any) -> None:
-            _LOGGER.debug("USGS Quakes: Ejecutando actualización periódica del feed")
-            await self.async_update()
-
-        async_track_time_interval(
-            self._hass, update, SCAN_INTERVAL, cancel_on_shutdown=True
-        )
-        _LOGGER.debug("Feed entity manager initialized")
-        await self.async_update()  # Ensure first fetch on init
-
     async def async_update(self) -> None:
         _LOGGER.debug("USGS Quakes: Ejecutando async_update (manager)")
-        await self._feed_manager.update()
+        async with self._update_lock:
+            await self._feed_manager.update()
         self._remove_stale_registry_entries()
         _LOGGER.debug("Feed entity manager updated. Entradas del feed: %d", len(self._feed_manager.feed_entries))
 
